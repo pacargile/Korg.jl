@@ -38,6 +38,29 @@
         end
     end
 
+    @testset "scattering source function at high albedo" begin
+        # Regression test: with the albedo near 1 the Ng extrapolation moves away from the fixed
+        # point again and again.  The solver used to run to its iteration cap and return the
+        # unconverged source function (wrong by factors of a few) without a word.  It must now
+        # drop the acceleration where it fails, converge, and agree with the plain iteration.
+        RT = Korg.RadiativeTransfer
+        atm = Korg.read_model_atmosphere("data/sun.mod")
+        T = Korg.get_temps(atm)
+        α_ref = [l.number_density for l in atm.layers] .* 1e-26
+        α_scat = α_ref .* ones(1, 3)
+        α_abs = α_scat .* 1e-4                                  # albedo 0.9999 at every depth
+        B = Korg.blackbody.(T, [1.9e-5 2.0e-5 2.1e-5])
+        fast = RT.solve_scattering_source_function(atm, α_abs, α_scat, B, 20; α_ref=α_ref)
+        slow = RT.solve_scattering_source_function(atm, α_abs, α_scat, B, 20; α_ref=α_ref,
+                                                   accelerate=false, tol=1e-7, maxiter=100_000)
+        @test fast.unaccelerated > 0                            # the case does trip the safeguard
+        @test fast.estimated_error < 1e-4
+        @test fast.source_function≈slow.source_function rtol=5e-4
+        # running out of iterations is an error, not an answer
+        @test_throws ErrorException RT.solve_scattering_source_function(atm, α_abs, α_scat, B, 20;
+                                                                        α_ref=α_ref, maxiter=20)
+    end
+
     @testset "mu grid" begin
         @testset "valid specifications" for mu_specification in [
             5,

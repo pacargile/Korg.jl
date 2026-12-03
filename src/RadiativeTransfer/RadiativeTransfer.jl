@@ -346,16 +346,20 @@ thermal source, i.e. the Planck function) are matrices of shape layers × wavele
 
 Treating scattering thermally (Korg's current default) corresponds to `S = B`; this routine instead
 lets scattered photons redistribute, which brightens the emergent flux where the albedo `a` is large
-(the metal-poor near-UV).  Returns a `NamedTuple` `(; source_function, iterations, final_change,
-albedo, lambda_diag)`.
+(the metal-poor near-UV).  Returns a `NamedTuple` `(; source_function, mean_intensity, iterations,
+final_change, estimated_error, unaccelerated, albedo, lambda_diag)`.
 
 # Keyword arguments
 
   - `α_ref`, `τ_ref`: reference opacity / optical depth for the anchored τ scheme (as in
     [`radiative_transfer`](@ref)).
-  - `tol` (default `1e-4`): convergence threshold on `max|ΔS/S|`.
-  - `maxiter` (default `500`): iteration cap.
-  - `accelerate` (default `true`): apply Ng acceleration every `ng_every` iterations.
+  - `tol` (default `1e-4`): convergence threshold on the estimated relative error of `S`, which is
+    `max|ΔS/S|` of the last step scaled by `r/(1-r)` where the iteration contracts at a rate
+    `r > 1/2`.
+  - `maxiter` (default `5000`): iteration cap.  Reaching it is an error.
+  - `accelerate` (default `true`): apply Ng acceleration every `ng_every` iterations.  A wavelength
+    at which an extrapolation increases the change of the next step is returned to the iterate
+    before it and finished without acceleration.
   - `ng_every` (default `4`): Ng cadence.
   - `lambda_diag` (default `nothing`): a precomputed Λ* diagonal (layers × wavelengths) to use instead
     of [`lambda_star_diagonal`](@ref).  Only affects the convergence rate, not the converged answer;
@@ -365,7 +369,7 @@ albedo, lambda_diag)`.
 function solve_scattering_source_function(atm::PlanarAtmosphere, α_abs, α_scat, B, μ_points;
                                           α_ref=nothing,
                                           τ_ref=isnothing(α_ref) ? nothing : get_tau_refs(atm),
-                                          tol=1e-4, maxiter=500, accelerate=true, ng_every=4,
+                                          tol=1e-4, maxiter=5000, accelerate=true, ng_every=4,
                                           lambda_diag=nothing, verbose=false)
     α_tot = α_abs .+ α_scat
     # single-scattering albedo, clamped just below 1 so the (1 - aΛ*) denominator stays positive
@@ -384,29 +388,81 @@ function solve_scattering_source_function(atm::PlanarAtmosphere, α_abs, α_scat
                        isnothing(α_ref) ? eltype(B) : eltype(α_ref))
     S = S_el.(B)                                         # initial guess: the S = B thermal answer
     history = Vector{typeof(S)}()
-    Δ = convert(S_el, Inf)
+    nλ = size(S, 2)
+    # Everything below is kept per wavelength (column): the columns are independent problems.
+    Δ = fill(convert(S_el, Inf), nλ)                     # max|ΔS/S| of the latest step
+    err = copy(Δ)                                        # estimated distance from the fixed point
+    rate = zeros(S_el, nλ)                               # contraction rate of the plain iteration
+    ng_ok = trues(nλ)                                    # Ng still allowed at this wavelength
+    done = falses(nλ)                                    # converged, and left alone by Ng since
+    err_done = copy(err)                                 # the estimate at which it converged
+    S_pre, Δ_pre = S, Δ                                  # iterate and change before the last Ng step
+    after_ng = false
+    accelerated = falses(nλ)                             # extrapolated by the last Ng step
     iters = 0
     for n in 1:maxiter
         iters = n
         J = mean_intensity(atm, α_tot, S, μ_points; α_ref=α_ref, τ_ref=τ_ref)
         # ALI update: S = [(1-a)B + a J - a Λ* S] / (1 - a Λ*)
         S_new = @. ((1 - a) * B + a * J - a * Λ * S) / denom
-        Δ = maximum(abs.(S_new .- S) ./ abs.(S_new))
+        Δ_last = Δ
+        Δ = vec(maximum(abs.(S_new .- S) ./ abs.(S_new); dims=1))
+        if after_ng
+            # An Ng extrapolation is judged by the step that follows it.  Where the change grew,
+            # the extrapolation moved away from the fixed point (this happens as the albedo
+            # approaches 1, and then repeats without end): go back to the iterate before it and
+            # finish that wavelength with the plain iteration, which is a contraction.
+            for k in 1:nλ
+                if accelerated[k] && !(Δ[k] <= Δ_pre[k])
+                    ng_ok[k] = false
+                    @views S_new[:, k] .= S_pre[:, k]
+                    Δ[k] = Δ_pre[k]
+                end
+            end
+        elseif n > 1
+            @. rate = Δ / Δ_last
+        end
+        # A small step is not a small error when the iteration contracts slowly: for a rate r the
+        # remaining distance is Δ·r/(1-r).  This is Δ itself until r exceeds 1/2.
+        @. err = ifelse(Δ == 0, zero(S_el),
+                        ifelse(rate < 1, Δ * max(1, rate / (1 - rate)), convert(S_el, Inf)))
+        # Convergence is recorded once per wavelength: a converged column keeps being iterated
+        # with the others, but its steps are then at the rounding level of the formal solution,
+        # where their ratio says nothing.
+        for k in 1:nλ
+            if !done[k] && err[k] < tol
+                done[k] = true
+                err_done[k] = err[k]
+            end
+        end
         S = S_new
         push!(history, copy(S))
         length(history) > 4 && popfirst!(history)
+        after_ng = false
         if accelerate && length(history) == 4 && n % ng_every == 0
+            S_pre, Δ_pre = S, Δ
             S = ng_accelerate(history[4], history[3], history[2], history[1])
+            @. accelerated = ng_ok & !done
+            for k in 1:nλ
+                accelerated[k] || (@views S[:, k] .= S_pre[:, k])
+            end
             history[4] = copy(S)
+            after_ng = true
         end
-        verbose && @info "coherent scattering" iter=n maxreldiff=Float64(Δ)
-        Δ < tol && break
+        verbose && @info "coherent scattering" iter=n maxreldiff=maximum(Δ) converged=count(done) unaccelerated=count(!, ng_ok)
+        all(done) && break
+    end
+    if !all(done)
+        throw(ErrorException("coherent scattering: the source function did not converge in " *
+                             "$maxiter iterations at $(count(!, done)) of $nλ wavelengths " *
+                             "(largest change of the last step $(maximum(Δ[.!done])), " *
+                             "tolerance $tol, largest albedo $(maximum(a)))"))
     end
     # final mean intensity consistent with the converged source function (used by callers that need
     # J on the fine wavelength grid, e.g. synthesize interpolates it across lines)
     J = mean_intensity(atm, α_tot, S, μ_points; α_ref=α_ref, τ_ref=τ_ref)
-    (; source_function=S, mean_intensity=J, iterations=iters, final_change=Δ, albedo=a,
-     lambda_diag=Λ)
+    (; source_function=S, mean_intensity=J, iterations=iters, final_change=maximum(Δ),
+     estimated_error=maximum(err_done), unaccelerated=count(!, ng_ok), albedo=a, lambda_diag=Λ)
 end
 
 """

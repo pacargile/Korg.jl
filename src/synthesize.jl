@@ -27,6 +27,9 @@ The result of a synthesis. Returned by [`synthesize`](@ref).
   - `electron_number_density`: the electron number density at each atmospheric layer
   - `wavelengths`: The vector of vacuum wavelengths (in Å) over which the synthesis was performed.
     If `air_wavelengths=true` this will not be the same as the input wavelengths.
+  - `scattering`: `nothing` unless `coherent_scattering` was on, in which case a `NamedTuple`
+    describing the scattering source-function solve: `iterations`, `estimated_error`,
+    `unaccelerated` (continuum wavelengths finished without Ng acceleration) and `max_albedo`.
   - `subspectra`: A vector of ranges which can be used to index into `flux` to extract the spectrum
     for each range provided in `wavelength_ranges`.  If you use the standard `λ_start`, `λ_stop`,
     `λ_step` arguments, this will be a vector containing only one range.
@@ -43,6 +46,7 @@ The result of a synthesis. Returned by [`synthesize`](@ref).
     electron_number_density::Vector
     wavelengths::Vector
     subspectra::Vector
+    scattering::Union{NamedTuple,Nothing} = nothing
 end
 
 """
@@ -479,6 +483,7 @@ function synthesize(atm::ModelAtmosphere, linelist, A_X::AbstractVector{<:Real},
     # albedo can be diluted by line opacity (see `scattering_source` below).
     α_scat_fine = nothing
     J_fine = nothing
+    scattering = nothing
     if coherent_scattering
         α_cntm_abs_grid = permutedims(reduce(hcat, getindex.(triples, 4)))   # layers × n_cntm
         α_cntm_scat_grid = permutedims(reduce(hcat, getindex.(triples, 5)))
@@ -487,6 +492,10 @@ function synthesize(atm::ModelAtmosphere, linelist, A_X::AbstractVector{<:Real},
                                                                       α_cntm_scat_grid, B_cntm,
                                                                       mu_values; α_ref=α_ref)
         J_cntm = scat_sol.mean_intensity
+        scattering = (; iterations=scat_sol.iterations,
+                      estimated_error=scat_sol.estimated_error,
+                      unaccelerated=scat_sol.unaccelerated,
+                      max_albedo=maximum(scat_sol.albedo))
         # interpolate the (smooth, continuum-dominated) J and α_scat onto the synthesis grid
         α_scat_fine = similar(α)
         J_fine = similar(α)
@@ -594,7 +603,7 @@ function synthesize(atm::ModelAtmosphere, linelist, A_X::AbstractVector{<:Real},
     SynthesisResult(; flux, cntm, intensity, alpha=α, nlte_emissivity_deviation=nlte_dev,
                     mu_grid=collect(zip(μ_grid, μ_weights)), number_densities,
                     electron_number_density=nₑs, wavelengths=vcat(wls.wl_ranges_Å...),
-                    subspectra=subspectrum_indices(wls))
+                    subspectra=subspectrum_indices(wls), scattering)
 end
 
 """
